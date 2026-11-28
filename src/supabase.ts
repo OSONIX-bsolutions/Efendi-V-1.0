@@ -35,8 +35,24 @@ export function getSupabaseProjectRef(): string {
   }
 }
 
+const fetchWithAbortTimeout: typeof fetch = (input, init) => {
+  const timeoutMs = 10000;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const externalSignal = init?.signal;
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      ctrl.abort();
+    } else {
+      externalSignal.addEventListener('abort', () => ctrl.abort(), { once: true });
+    }
+  }
+  return fetch(input, { ...init, signal: ctrl.signal }).finally(() => clearTimeout(timer));
+};
+
 export const supabase: SupabaseClient = isSupabaseConfigured
   ? createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      global: { fetch: fetchWithAbortTimeout },
       auth: {
         persistSession: true,
         autoRefreshToken: true,
@@ -142,6 +158,20 @@ export function orderToRow(order: SavedOrder): any {
   };
 }
 
+async function withTimeout<T>(promise: PromiseLike<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      Promise.resolve(promise),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export const supabaseService = {
   // Connection Test
   async testConnection(): Promise<{ ok: boolean; message: string }> {
@@ -149,7 +179,11 @@ export const supabaseService = {
       return { ok: false, message: 'Supabase environment variables not configured' };
     }
     try {
-      const { error } = await supabase.from('store_settings').select('id').limit(1);
+      const { error } = await withTimeout(
+        supabase.from('store_settings').select('id').limit(1),
+        8000,
+        'Supabase PostgreSQL connection'
+      );
       if (error) throw error;
       return { ok: true, message: 'Supabase PostgreSQL connected' };
     } catch (e: any) {
@@ -157,18 +191,114 @@ export const supabaseService = {
     }
   },
 
+  async fetchCatalogSnapshot(): Promise<{
+    ok: boolean;
+    categories: Category[];
+    menuItems: MenuItem[];
+    settings: StoreSettings | null;
+    error?: string;
+  }> {
+    if (!isSupabaseConfigured) {
+      return {
+        ok: false,
+        categories: [],
+        menuItems: [],
+        settings: null,
+        error: 'Supabase environment variables are not configured.',
+      };
+    }
+
+    try {
+      const [catRes, itemRes, setRes] = await withTimeout(
+        Promise.all([
+          supabase.from('categories').select('*').order('sort_order', { ascending: true }),
+          supabase.from('menu_items').select('*').order('sort_order', { ascending: true }),
+          supabase.from('store_settings').select('*').eq('id', 'store_config').maybeSingle(),
+        ]),
+        8000,
+        'Supabase catalog query'
+      );
+
+      if (catRes.error || itemRes.error) {
+        return {
+          ok: false,
+          categories: [],
+          menuItems: [],
+          settings: null,
+          error: catRes.error?.message || itemRes.error?.message || 'Failed to read menu catalog from Supabase.',
+        };
+      }
+
+      let settings: StoreSettings | null = null;
+      if (!setRes.error && setRes.data) {
+        const data = setRes.data;
+        const parsed =
+          data.data && typeof data.data === 'string'
+            ? JSON.parse(data.data)
+            : data.data && typeof data.data === 'object'
+            ? data.data
+            : {};
+        const clean = stripSensitiveSettingsFields<StoreSettings>({
+          ...parsed,
+          ...(data.whatsapp_number ? { whatsappNumber: data.whatsapp_number } : {}),
+          ...(data.telegram_username ? { telegramUsername: data.telegram_username } : {}),
+          ...(typeof data.whatsapp_enabled === 'boolean'
+            ? { whatsappEnabled: data.whatsapp_enabled }
+            : {}),
+          ...(typeof data.telegram_enabled === 'boolean'
+            ? { telegramEnabled: data.telegram_enabled }
+            : {}),
+          ...(typeof data.direct_ordering_only === 'boolean'
+            ? { directOrderingOnly: data.direct_ordering_only }
+            : {}),
+        });
+        settings = normalizeWorkingHoursSettings(
+          {
+            ...clean,
+            whatsappNumber: clean.whatsappNumber ? normalizeWhatsAppNumber(clean.whatsappNumber) : '',
+            telegramUsername: clean.telegramUsername
+              ? normalizeTelegramUsername(clean.telegramUsername)
+              : '',
+          },
+          data
+        );
+      }
+
+      return {
+        ok: true,
+        categories: (catRes.data || []).map(rowToCategory),
+        menuItems: (itemRes.data || []).map(rowToMenuItem),
+        settings,
+      };
+    } catch (e: any) {
+      return {
+        ok: false,
+        categories: [],
+        menuItems: [],
+        settings: null,
+        error: e?.message || 'Supabase database query failed or timed out.',
+      };
+    }
+  },
+
   // 1. Categories
   async getCategories(): Promise<Category[]> {
     if (!isSupabaseConfigured) return [];
-    const { data, error } = await supabase
-      .from('categories')
-      .select('*')
-      .order('sort_order', { ascending: true });
-    if (error) {
-      console.warn('Error fetching categories from Supabase:', error);
+    try {
+      const { data, error } = await withTimeout(
+        supabase.from('categories').select('*').order('sort_order', { ascending: true }),
+        8000,
+        'Supabase categories query'
+      );
+      if (error) {
+        console.warn('Error fetching categories from Supabase:', error);
+        return [];
+      }
+      return (data || []).map(rowToCategory);
+    } catch (e: any) {
+      console.warn('Categories fetch error:', e?.message);
       return [];
     }
-    return (data || []).map(rowToCategory);
   },
 
   async setCategory(cat: Category): Promise<void> {
@@ -192,30 +322,28 @@ export const supabaseService = {
 
   subscribeCategories(onUpdate: (cats: Category[]) => void): () => void {
     if (!isSupabaseConfigured) return () => {};
-    this.getCategories()
-      .then((cats) => {
-        if (cats && cats.length > 0) onUpdate(cats);
-      })
-      .catch(() => {});
-
-    const channel: RealtimeChannel = supabase
-      .channel('public:categories')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'categories' }, () => {
-        this.getCategories()
-          .then((cats) => {
-            if (cats && cats.length > 0) onUpdate(cats);
-          })
-          .catch(() => {});
-      })
-      .subscribe();
-
-    const interval = setInterval(() => {
+    let inFlight = false;
+    const refresh = () => {
+      if (inFlight || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
+        return;
+      }
+      inFlight = true;
       this.getCategories()
         .then((cats) => {
           if (cats && cats.length > 0) onUpdate(cats);
         })
-        .catch(() => {});
-    }, 6000);
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+
+    const channel: RealtimeChannel = supabase
+      .channel('public:categories')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'categories' }, refresh)
+      .subscribe();
+
+    const interval = setInterval(refresh, 30000);
 
     return () => {
       clearInterval(interval);
@@ -226,15 +354,21 @@ export const supabaseService = {
   // 2. Menu Items
   async getMenuItems(): Promise<MenuItem[]> {
     if (!isSupabaseConfigured) return [];
-    const { data, error } = await supabase
-      .from('menu_items')
-      .select('*')
-      .order('sort_order', { ascending: true });
-    if (error) {
-      console.warn('Error fetching menu items from Supabase:', error);
+    try {
+      const { data, error } = await withTimeout(
+        supabase.from('menu_items').select('*').order('sort_order', { ascending: true }),
+        8000,
+        'Supabase menu items query'
+      );
+      if (error) {
+        console.warn('Error fetching menu items from Supabase:', error);
+        return [];
+      }
+      return (data || []).map(rowToMenuItem);
+    } catch (e: any) {
+      console.warn('Menu items fetch error:', e?.message);
       return [];
     }
-    return (data || []).map(rowToMenuItem);
   },
 
   async setMenuItem(item: MenuItem): Promise<void> {
@@ -268,30 +402,28 @@ export const supabaseService = {
 
   subscribeMenuItems(onUpdate: (items: MenuItem[]) => void): () => void {
     if (!isSupabaseConfigured) return () => {};
-    this.getMenuItems()
-      .then((items) => {
-        if (items && items.length > 0) onUpdate(items);
-      })
-      .catch(() => {});
-
-    const channel: RealtimeChannel = supabase
-      .channel('public:menu_items')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'menu_items' }, () => {
-        this.getMenuItems()
-          .then((items) => {
-            if (items && items.length > 0) onUpdate(items);
-          })
-          .catch(() => {});
-      })
-      .subscribe();
-
-    const interval = setInterval(() => {
+    let inFlight = false;
+    const refresh = () => {
+      if (inFlight || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
+        return;
+      }
+      inFlight = true;
       this.getMenuItems()
         .then((items) => {
           if (items && items.length > 0) onUpdate(items);
         })
-        .catch(() => {});
-    }, 6000);
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+
+    const channel: RealtimeChannel = supabase
+      .channel('public:menu_items')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'menu_items' }, refresh)
+      .subscribe();
+
+    const interval = setInterval(refresh, 30000);
 
     return () => {
       clearInterval(interval);
@@ -302,12 +434,13 @@ export const supabaseService = {
   // 3. Settings
   async getSettings(): Promise<StoreSettings | null> {
     if (!isSupabaseConfigured) return null;
-    const { data, error } = await supabase
-      .from('store_settings')
-      .select('*')
-      .eq('id', 'store_config')
-      .single();
-    if (error || !data) return null;
+    try {
+      const { data, error } = await withTimeout(
+        supabase.from('store_settings').select('*').eq('id', 'store_config').single(),
+        8000,
+        'Supabase store settings query'
+      );
+      if (error || !data) return null;
     const parsed =
       data.data && typeof data.data === 'string'
         ? JSON.parse(data.data)
@@ -328,16 +461,20 @@ export const supabaseService = {
         ? { directOrderingOnly: data.direct_ordering_only }
         : {}),
     });
-    return normalizeWorkingHoursSettings(
-      {
-        ...clean,
-        whatsappNumber: clean.whatsappNumber ? normalizeWhatsAppNumber(clean.whatsappNumber) : '',
-        telegramUsername: clean.telegramUsername
-          ? normalizeTelegramUsername(clean.telegramUsername)
-          : '',
-      },
-      data
-    );
+      return normalizeWorkingHoursSettings(
+        {
+          ...clean,
+          whatsappNumber: clean.whatsappNumber ? normalizeWhatsAppNumber(clean.whatsappNumber) : '',
+          telegramUsername: clean.telegramUsername
+            ? normalizeTelegramUsername(clean.telegramUsername)
+            : '',
+        },
+        data
+      );
+    } catch (e: any) {
+      console.warn('Settings fetch error:', e?.message);
+      return null;
+    }
   },
 
   async setSettings(settings: StoreSettings): Promise<{ ok: boolean; error?: string }> {
@@ -365,30 +502,28 @@ export const supabaseService = {
 
   subscribeSettings(onUpdate: (settings: StoreSettings) => void): () => void {
     if (!isSupabaseConfigured) return () => {};
-    this.getSettings()
-      .then((s) => {
-        if (s) onUpdate(s);
-      })
-      .catch(() => {});
-
-    const channel: RealtimeChannel = supabase
-      .channel('public:store_settings')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'store_settings' }, () => {
-        this.getSettings()
-          .then((s) => {
-            if (s) onUpdate(s);
-          })
-          .catch(() => {});
-      })
-      .subscribe();
-
-    const interval = setInterval(() => {
+    let inFlight = false;
+    const refresh = () => {
+      if (inFlight || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
+        return;
+      }
+      inFlight = true;
       this.getSettings()
         .then((s) => {
           if (s) onUpdate(s);
         })
-        .catch(() => {});
-    }, 6000);
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+
+    const channel: RealtimeChannel = supabase
+      .channel('public:store_settings')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'store_settings' }, refresh)
+      .subscribe();
+
+    const interval = setInterval(refresh, 30000);
 
     return () => {
       clearInterval(interval);
@@ -426,18 +561,26 @@ export const supabaseService = {
 
   subscribeOrders(onUpdate: (orders: SavedOrder[]) => void): () => void {
     if (!isSupabaseConfigured) return () => {};
-    this.getOrders().then(onUpdate).catch(() => {});
+    let inFlight = false;
+    const refresh = () => {
+      if (inFlight || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
+        return;
+      }
+      inFlight = true;
+      this.getOrders()
+        .then(onUpdate)
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
+    };
 
     const channel: RealtimeChannel = supabase
       .channel('public:orders')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, () => {
-        this.getOrders().then(onUpdate).catch(() => {});
-      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, refresh)
       .subscribe();
 
-    const interval = setInterval(() => {
-      this.getOrders().then(onUpdate).catch(() => {});
-    }, 5000);
+    const interval = setInterval(refresh, 15000);
 
     return () => {
       clearInterval(interval);

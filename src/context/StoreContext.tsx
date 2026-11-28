@@ -46,6 +46,8 @@ interface StoreContextValue {
   isAdminAuthenticated: boolean;
   currentAdminRole: AdminRole | null;
   isLoadingCatalog: boolean;
+  catalogError: string | null;
+  retryLoadCatalog: () => void;
   isLoadingOrders: boolean;
   setCurrentAdminRole: (role: AdminRole | null) => void;
   setIsAdminAuthenticated: (auth: boolean, role?: AdminRole) => void;
@@ -184,8 +186,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [isAdminAuthenticated, setIsAdminAuthenticatedState] = useState<boolean>(false);
   const [currentAdminRole, setCurrentAdminRoleState] = useState<AdminRole | null>(null);
   const [isLoadingCatalog, setIsLoadingCatalog] = useState<boolean>(true);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [catalogReloadTick, setCatalogReloadTick] = useState<number>(0);
   const [isLoadingOrders, setIsLoadingOrders] = useState<boolean>(false);
   const hasBootstrappedCatalogRef = useRef<boolean>(false);
+
+  const retryLoadCatalog = () => {
+    setCatalogError(null);
+    setIsLoadingCatalog(true);
+    setCatalogReloadTick((t) => t + 1);
+  };
 
   const setCurrentAdminRole = (role: AdminRole | null) => {
     setCurrentAdminRoleState(role);
@@ -267,46 +277,109 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setIsLoadingCatalog(true);
     }
 
+    const fetchWithTimeout = async (url: string, init: RequestInit = {}, timeoutMs = 8500) => {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+      try {
+        return await fetch(url, { ...init, signal: ctrl.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
     const loadInitialFromApi = async () => {
+      let apiMenuOk = false;
+      let apiFailureMessage: string | null = null;
+
       try {
         const token = await supabaseService.getAccessToken();
         const headers: HeadersInit = token ? { Authorization: `Bearer ${token}` } : {};
         const [menuRes, catRes, setRes] = await Promise.all([
-          fetch('/api/menu', { headers }),
-          fetch('/api/categories'),
-          fetch('/api/settings'),
+          fetchWithTimeout('/api/menu', { headers }),
+          fetchWithTimeout('/api/categories'),
+          fetchWithTimeout('/api/settings'),
         ]);
         if (!active) return;
 
         if (menuRes.ok) {
-          const items = await menuRes.json();
-          if (Array.isArray(items) && items.length > 0) {
-            setMenuItems(items);
+          const rawMenu = await menuRes.text();
+          if (!rawMenu.trim().startsWith('<')) {
+            const items = JSON.parse(rawMenu);
+            if (Array.isArray(items)) {
+              apiMenuOk = true;
+              setCatalogError(null);
+              if (items.length > 0) {
+                setMenuItems(items);
+              }
+            }
+          }
+        } else {
+          try {
+            const errBody = await menuRes.json();
+            apiFailureMessage = errBody?.error || `Menu API failed (${menuRes.status})`;
+          } catch {
+            apiFailureMessage = `Menu API failed (${menuRes.status})`;
           }
         }
+
         if (catRes.ok) {
-          const cats = await catRes.json();
-          if (Array.isArray(cats) && cats.length > 0) {
-            setCategories(cats);
+          const rawCat = await catRes.text();
+          if (!rawCat.trim().startsWith('<')) {
+            const cats = JSON.parse(rawCat);
+            if (Array.isArray(cats) && cats.length > 0) {
+              setCategories(cats);
+            }
           }
         }
         if (setRes.ok) {
-          const settings = await setRes.json();
-          if (settings && typeof settings === 'object') {
+          const rawSet = await setRes.text();
+          if (!rawSet.trim().startsWith('<')) {
+            const settings = JSON.parse(rawSet);
+            if (settings && typeof settings === 'object') {
+              setStoreSettings((prev) =>
+                normalizeWorkingHoursSettings(
+                  stripSensitiveSettingsFields({ ...prev, ...settings })
+                )
+              );
+            }
+          }
+        }
+      } catch (err: any) {
+        apiFailureMessage =
+          err?.name === 'AbortError'
+            ? 'Server API request timed out.'
+            : err?.message || 'Unable to reach menu API.';
+        console.warn('Initial catalog load error:', err);
+      }
+
+      if (!active) return;
+
+      if (!apiMenuOk) {
+        const snapshot = await supabaseService.fetchCatalogSnapshot();
+        if (!active) return;
+        if (snapshot.ok) {
+          setCatalogError(null);
+          if (snapshot.menuItems.length > 0) setMenuItems(snapshot.menuItems);
+          if (snapshot.categories.length > 0) setCategories(snapshot.categories);
+          if (snapshot.settings) {
             setStoreSettings((prev) =>
               normalizeWorkingHoursSettings(
-                stripSensitiveSettingsFields({ ...prev, ...settings })
+                stripSensitiveSettingsFields({ ...prev, ...snapshot.settings })
               )
             );
           }
+        } else {
+          setCatalogError(
+            snapshot.error ||
+              apiFailureMessage ||
+              'Unable to retrieve menu data from Supabase database.'
+          );
         }
-      } catch (err) {
-        console.warn('Initial catalog load error:', err);
-      } finally {
-        hasBootstrappedCatalogRef.current = true;
-        if (active) {
-          setIsLoadingCatalog(false);
-        }
+      }
+
+      hasBootstrappedCatalogRef.current = true;
+      if (active) {
+        setIsLoadingCatalog(false);
       }
     };
 
@@ -315,6 +388,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const unsubMenu = supabaseService.subscribeMenuItems((items) => {
       if (!active || Date.now() - lastLocalMutationRef.current < 4000) return;
       if (items && items.length > 0) {
+        setCatalogError(null);
         setMenuItems(items);
       }
     });
@@ -351,7 +425,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       unsubCats();
       unsubSettings();
     };
-  }, [isAdminAuthenticated]);
+  }, [isAdminAuthenticated, catalogReloadTick]);
 
   // Subscribe to customer orders ONLY when authenticated as staff/admin/developer
   useEffect(() => {
@@ -945,6 +1019,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         isAdminAuthenticated,
         currentAdminRole,
         isLoadingCatalog,
+        catalogError,
+        retryLoadCatalog,
         isLoadingOrders,
         setCurrentAdminRole,
         setIsAdminAuthenticated,

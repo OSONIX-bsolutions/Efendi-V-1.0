@@ -63,10 +63,25 @@ if (!SUPABASE_SERVICE_ROLE_KEY) {
   );
 }
 
+const serverFetchWithTimeout: typeof fetch = (input, init) => {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 9000);
+  const externalSignal = init?.signal;
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      ctrl.abort();
+    } else {
+      externalSignal.addEventListener('abort', () => ctrl.abort(), { once: true });
+    }
+  }
+  return fetch(input, { ...init, signal: ctrl.signal }).finally(() => clearTimeout(timer));
+};
+
 function safeCreateSupabaseClient(url: string, key: string): SupabaseClient | null {
   if (!/^https?:\/\/.+/i.test(url) || !key) return null;
   try {
     return createClient(url, key, {
+      global: { fetch: serverFetchWithTimeout },
       auth: { autoRefreshToken: false, persistSession: false },
     });
   } catch (err: any) {
@@ -87,7 +102,10 @@ const supabaseAdmin: SupabaseClient | null =
 function createUserSupabaseClient(accessToken: string): SupabaseClient | null {
   if (!isSupabaseConfigured || !accessToken) return null;
   return createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-    global: { headers: { Authorization: `Bearer ${accessToken}` } },
+    global: {
+      fetch: serverFetchWithTimeout,
+      headers: { Authorization: `Bearer ${accessToken}` },
+    },
     auth: { autoRefreshToken: false, persistSession: false },
   });
 }
@@ -98,7 +116,24 @@ let categoriesMemory: Category[] = [...DEFAULT_CATEGORIES];
 let settingsMemory: StoreSettings = { ...DEFAULT_STORE_SETTINGS };
 let ordersMemory: SavedOrder[] = [...INITIAL_ORDERS];
 let lastSupabaseSyncAt = 0;
+let lastSyncOk = false;
+let lastSyncError: string | null = null;
+let syncInFlightPromise: Promise<void> | null = null;
 let pendingOrderCounterOverride: number | null = null;
+
+async function withTimeout<T>(promise: PromiseLike<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      Promise.resolve(promise),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 function stripSensitiveSettingsFields<T extends Record<string, any>>(settings: T): T {
   if (!settings || typeof settings !== 'object') return settings;
@@ -450,70 +485,99 @@ const upload = multer({
   },
 });
 
-async function syncFromSupabase(force = false) {
+async function syncFromSupabase(force = false, timeoutMs = 6000) {
   const client = supabaseAdmin || supabasePublic;
-  if (!client) return;
-  if (!force && Date.now() - lastSupabaseSyncAt < 3000 && menuItemsMemory.length > 0) {
+  if (!client) {
+    lastSyncOk = false;
+    lastSyncError = 'Supabase is not configured on the server.';
     return;
   }
-
-  try {
-    const [catRes, itemRes, setRes] = await Promise.all([
-      client.from('categories').select('*').order('sort_order', { ascending: true }),
-      client.from('menu_items').select('*').order('sort_order', { ascending: true }),
-      client.from('store_settings').select('*').eq('id', 'store_config').maybeSingle(),
-    ]);
-
-    if (!itemRes.error && Array.isArray(itemRes.data)) {
-      menuItemsMemory = itemRes.data.map(rowToMenuItem);
-    }
-    if (!catRes.error && Array.isArray(catRes.data)) {
-      categoriesMemory = catRes.data.map(rowToCategory);
-    }
-    if (!setRes.error && setRes.data) {
-      const rowData = setRes.data.data;
-      const parsed =
-        rowData && typeof rowData === 'string'
-          ? JSON.parse(rowData)
-          : rowData && typeof rowData === 'object'
-          ? rowData
-          : {};
-      const merged = normalizeDispatchSettings(
-        stripSensitiveSettingsFields({
-          ...DEFAULT_STORE_SETTINGS,
-          ...parsed,
-          ...(setRes.data.whatsapp_number
-            ? { whatsappNumber: setRes.data.whatsapp_number }
-            : {}),
-          ...(setRes.data.telegram_username
-            ? { telegramUsername: setRes.data.telegram_username }
-            : {}),
-          ...(typeof setRes.data.whatsapp_enabled === 'boolean'
-            ? { whatsappEnabled: setRes.data.whatsapp_enabled }
-            : {}),
-          ...(typeof setRes.data.telegram_enabled === 'boolean'
-            ? { telegramEnabled: setRes.data.telegram_enabled }
-            : {}),
-          ...(typeof setRes.data.direct_ordering_only === 'boolean'
-            ? { directOrderingOnly: setRes.data.direct_ordering_only }
-            : {}),
-        }),
-        setRes.data
-      );
-      if (pendingOrderCounterOverride !== null) {
-        const dbNext =
-          typeof merged.nextOrderNumber === 'number' && merged.nextOrderNumber > 0
-            ? merged.nextOrderNumber
-            : 1;
-        merged.nextOrderNumber = Math.max(dbNext, pendingOrderCounterOverride);
-      }
-      settingsMemory = merged;
-    }
-
-    lastSupabaseSyncAt = Date.now();
-  } catch (e) {
-    console.warn('Supabase sync skipped:', e);
+  if (!force && lastSyncOk && Date.now() - lastSupabaseSyncAt < 3000 && menuItemsMemory.length > 0) {
+    return;
   }
+  if (syncInFlightPromise) {
+    return syncInFlightPromise;
+  }
+
+  syncInFlightPromise = (async () => {
+    try {
+      const [catRes, itemRes, setRes] = await withTimeout(
+        Promise.all([
+          client.from('categories').select('*').order('sort_order', { ascending: true }),
+          client.from('menu_items').select('*').order('sort_order', { ascending: true }),
+          client.from('store_settings').select('*').eq('id', 'store_config').maybeSingle(),
+        ]),
+        timeoutMs,
+        'Supabase PostgreSQL query'
+      );
+
+      if (catRes.error || itemRes.error) {
+        const msg = catRes.error?.message || itemRes.error?.message || 'Supabase query failed';
+        lastSyncOk = false;
+        lastSyncError = msg;
+        console.warn('Supabase sync error:', msg);
+        return;
+      }
+
+      if (Array.isArray(itemRes.data)) {
+        menuItemsMemory = itemRes.data.map(rowToMenuItem);
+      }
+      if (Array.isArray(catRes.data)) {
+        categoriesMemory = catRes.data.map(rowToCategory);
+      }
+      if (!setRes.error && setRes.data) {
+        const rowData = setRes.data.data;
+        const parsed =
+          rowData && typeof rowData === 'string'
+            ? JSON.parse(rowData)
+            : rowData && typeof rowData === 'object'
+            ? rowData
+            : {};
+        const merged = normalizeDispatchSettings(
+          stripSensitiveSettingsFields({
+            ...DEFAULT_STORE_SETTINGS,
+            ...parsed,
+            ...(setRes.data.whatsapp_number
+              ? { whatsappNumber: setRes.data.whatsapp_number }
+              : {}),
+            ...(setRes.data.telegram_username
+              ? { telegramUsername: setRes.data.telegram_username }
+              : {}),
+            ...(typeof setRes.data.whatsapp_enabled === 'boolean'
+              ? { whatsappEnabled: setRes.data.whatsapp_enabled }
+              : {}),
+            ...(typeof setRes.data.telegram_enabled === 'boolean'
+              ? { telegramEnabled: setRes.data.telegram_enabled }
+              : {}),
+            ...(typeof setRes.data.direct_ordering_only === 'boolean'
+              ? { directOrderingOnly: setRes.data.direct_ordering_only }
+              : {}),
+          }),
+          setRes.data
+        );
+        if (pendingOrderCounterOverride !== null) {
+          const dbNext =
+            typeof merged.nextOrderNumber === 'number' && merged.nextOrderNumber > 0
+              ? merged.nextOrderNumber
+              : 1;
+          merged.nextOrderNumber = Math.max(dbNext, pendingOrderCounterOverride);
+        }
+        settingsMemory = merged;
+      }
+
+      lastSyncOk = true;
+      lastSyncError = null;
+      lastSupabaseSyncAt = Date.now();
+    } catch (e: any) {
+      lastSyncOk = false;
+      lastSyncError = e?.message || 'Supabase database request failed or timed out';
+      console.warn('Supabase sync skipped:', lastSyncError);
+    } finally {
+      syncInFlightPromise = null;
+    }
+  })();
+
+  return syncInFlightPromise;
 }
 
 // Inject strictly non-secret public Supabase coordinates into served HTML
@@ -557,7 +621,8 @@ function getAllowedOrigins(): Set<string> {
 export async function createApp(options?: { serveFrontend?: boolean }): Promise<express.Express> {
   const shouldServeFrontend = options?.serveFrontend ?? !isVercel;
   if (shouldServeFrontend) {
-    await syncFromSupabase(true).catch(() => {});
+    // Cap startup sync so an unreachable/paused database never prevents Express from binding PORT
+    await syncFromSupabase(true, 2500).catch(() => {});
   }
 
   const app = express();
@@ -609,7 +674,7 @@ export async function createApp(options?: { serveFrontend?: boolean }): Promise<
     });
   }
 
-  // Health check for Google Cloud Run
+  // Health check for Google Cloud Run / Vercel
   app.get('/api/health', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json({
@@ -618,6 +683,10 @@ export async function createApp(options?: { serveFrontend?: boolean }): Promise<
       environment: isProduction ? 'production' : 'development',
       supabaseConfigured: isSupabaseConfigured,
       adminClientConfigured: Boolean(supabaseAdmin),
+      databaseReachable: lastSyncOk,
+      lastSyncError,
+      menuItemsCached: menuItemsMemory.length,
+      categoriesCached: categoriesMemory.length,
       timestamp: new Date().toISOString(),
     });
   });
@@ -765,12 +834,18 @@ export async function createApp(options?: { serveFrontend?: boolean }): Promise<
 
   app.get('/api/menu', async (req: AuthRequest, res: Response) => {
     await syncFromSupabase();
+    if (isSupabaseConfigured && !lastSyncOk && menuItemsMemory.length === 0) {
+      return res.status(503).json({
+        error: lastSyncError || 'Supabase database is unreachable or paused.',
+      });
+    }
     const isTeamMember = await tryAuthenticateRequest(req);
     const items = isTeamMember
       ? menuItemsMemory
       : menuItemsMemory.filter((item) => !item.isHidden);
     const sorted = [...items].sort((a, b) => (a.sortOrder ?? 9999) - (b.sortOrder ?? 9999));
-    res.json(sorted);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json(sorted);
   });
 
   app.post(
@@ -915,10 +990,16 @@ export async function createApp(options?: { serveFrontend?: boolean }): Promise<
 
   app.get('/api/categories', async (_req: Request, res: Response) => {
     await syncFromSupabase();
+    if (isSupabaseConfigured && !lastSyncOk && categoriesMemory.length === 0) {
+      return res.status(503).json({
+        error: lastSyncError || 'Supabase database is unreachable or paused.',
+      });
+    }
     const sorted = [...categoriesMemory].sort(
       (a, b) => (a.sortOrder ?? 9999) - (b.sortOrder ?? 9999)
     );
-    res.json(sorted);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json(sorted);
   });
 
   app.put(

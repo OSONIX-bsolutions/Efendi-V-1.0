@@ -14,7 +14,7 @@ import { Footer } from './components/Footer';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { t } from './i18n/translations';
 import { MenuItem } from './types';
-import { Utensils, Heart, Sparkles, LayoutGrid, List, PlusCircle } from 'lucide-react';
+import { Utensils, Heart, Sparkles, LayoutGrid, List, PlusCircle, AlertTriangle, RefreshCw } from 'lucide-react';
 
 const MainMenuApp: React.FC = () => {
   const {
@@ -28,6 +28,8 @@ const MainMenuApp: React.FC = () => {
     currentAdminRole,
     setIsAdminAuthenticated,
     isLoadingCatalog,
+    catalogError,
+    retryLoadCatalog,
     storeSettings,
   } = useStore();
 
@@ -327,6 +329,45 @@ const MainMenuApp: React.FC = () => {
                 )}
               </section>
             ))}
+          </div>
+        ) : catalogError && menuItems.length === 0 ? (
+          <div className="py-14 text-center rounded-3xl bg-white dark:bg-neutral-900 border border-rose-500/30 p-8 my-4 shadow-sm">
+            <div className="w-16 h-16 rounded-3xl bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center justify-center mx-auto mb-4">
+              <AlertTriangle className="w-8 h-8" />
+            </div>
+            <h3 className="font-bold text-lg text-neutral-900 dark:text-white">
+              {language === 'tj'
+                ? 'Пайваст бо пойгоҳи маълумоти Supabase барқарор нашуд'
+                : language === 'ru'
+                ? 'Не удалось получить данные из базы Supabase'
+                : 'Unable to connect to Supabase database'}
+            </h3>
+            <p className="text-sm text-neutral-500 dark:text-neutral-400 max-w-lg mx-auto mt-2 leading-relaxed">
+              {language === 'tj'
+                ? 'Пойгоҳи маълумоти Supabase дар ҳолати таваққуф (Paused) аст ё ҷавоб намедиҳад. Лутфан лоиҳаи Supabase-ро санҷед ё дубора кӯшиш кунед.'
+                : language === 'ru'
+                ? 'База данных Supabase остановлена (Paused) или не отвечает вовремя. Проверьте статус проекта в панели Supabase и нажмите «Повторить».'
+                : 'Your Supabase PostgreSQL project may be paused or unresponsive. Check your Supabase dashboard status and retry.'}
+            </p>
+            <p className="text-xs font-mono text-rose-600 dark:text-rose-400 mt-3 max-w-xl mx-auto break-words">
+              {catalogError}
+            </p>
+            <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+              <button
+                type="button"
+                onClick={retryLoadCatalog}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 active:scale-95 text-white font-bold text-sm shadow-md shadow-amber-500/25 transition-all cursor-pointer"
+              >
+                <RefreshCw className="w-4 h-4" />
+                <span>
+                  {language === 'tj'
+                    ? 'Аз нав боргирӣ кардан'
+                    : language === 'ru'
+                    ? 'Повторить загрузку'
+                    : 'Retry Connection'}
+                </span>
+              </button>
+            </div>
           </div>
         ) : menuItems.length === 0 ? (
           <div className="py-16 text-center rounded-3xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 p-8 my-4 shadow-sm">
