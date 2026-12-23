@@ -17,6 +17,7 @@ import {
   Check,
   Clock,
 } from 'lucide-react';
+import { ChristmasLights, ChristmasTree } from './ChristmasDecor';
 
 interface HeaderProps {
   onOpenQR: () => void;
@@ -159,6 +160,8 @@ export const Header: React.FC<HeaderProps> = ({ onOpenQR, onOpenAdmin, onOpenMyO
       )}
       <header className={`sticky top-0 ${isMobileMenuOpen ? 'z-[45]' : 'z-30'} px-2.5 sm:px-4 pt-2 sm:pt-3 pointer-events-none transition-[z-index]`}>
       <div className="pointer-events-auto relative max-w-6xl mx-auto rounded-2xl sm:rounded-3xl bg-gradient-to-b from-white/75 via-white/60 to-white/45 dark:from-white/[0.12] dark:via-neutral-900/65 dark:to-neutral-950/75 backdrop-blur-2xl backdrop-saturate-180 border border-white/70 dark:border-white/15 shadow-[0_10px_36px_-10px_rgba(15,23,42,0.14),inset_0_1px_0_0_rgba(255,255,255,0.9)] dark:shadow-[0_14px_40px_-10px_rgba(0,0,0,0.6),inset_0_1px_0_0_rgba(255,255,255,0.2)] transition-all">
+        {/* Draped Christmas string lights */}
+        <ChristmasLights count={16} className="absolute -top-2 inset-x-4 sm:inset-x-6 z-20" />
         {/* Subtle liquid refraction specular edge */}
         <div
           aria-hidden="true"
@@ -189,8 +192,9 @@ export const Header: React.FC<HeaderProps> = ({ onOpenQR, onOpenAdmin, onOpenMyO
               />
             </div>
             <div className="min-w-0">
-              <h1 className="font-extrabold text-lg sm:text-xl tracking-tight text-neutral-900 dark:text-white whitespace-nowrap">
-                {storeSettings.name}
+              <h1 className="font-extrabold text-lg sm:text-xl tracking-tight text-neutral-900 dark:text-white whitespace-nowrap flex items-center gap-1.5">
+                <span>{storeSettings.name}</span>
+                <ChristmasTree className="w-5 h-6 sm:w-6 sm:h-7" />
               </h1>
               <p className="text-xs text-neutral-600/90 dark:text-neutral-300/80 hidden sm:block truncate max-w-xs lg:max-w-sm">
                 {storeSettings.tagline[language] || storeSettings.tagline.en}

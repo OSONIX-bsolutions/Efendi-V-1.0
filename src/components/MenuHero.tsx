@@ -3,6 +3,7 @@ import { useStore } from '../context/StoreContext';
 import { t } from '../i18n/translations';
 import { getEffectiveWorkingHours } from '../utils/workingHours';
 import { Heart, Clock, Sparkles, ChevronLeft, ChevronRight } from 'lucide-react';
+import { ChristmasTree } from './ChristmasDecor';
 
 interface MenuHeroProps {
   searchQuery?: string;
@@ -147,9 +148,12 @@ export const MenuHero: React.FC<MenuHeroProps> = ({
               </span>
             </div>
 
-            <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
-              {effectiveHours.daysNote[language] || effectiveHours.daysNote.en}
-            </span>
+            <div className="flex items-center gap-1.5">
+              <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                {effectiveHours.daysNote[language] || effectiveHours.daysNote.en}
+              </span>
+              <ChristmasTree className="w-4 h-5" />
+            </div>
           </>
         )}
       </div>

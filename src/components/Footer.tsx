@@ -13,6 +13,7 @@ import {
   MessageCircle,
   ShieldCheck,
 } from 'lucide-react';
+import { ChristmasLights, ChristmasTree } from './ChristmasDecor';
 
 interface FooterProps {
   onOpenAdmin: () => void;
@@ -49,7 +50,26 @@ export const Footer: React.FC<FooterProps> = ({ onOpenAdmin }) => {
     effectiveHours.daysNote.ru;
 
   return (
-    <footer className="mt-16 bg-white dark:bg-neutral-900 border-t border-neutral-200 dark:border-neutral-800 pt-12 pb-24 text-neutral-600 dark:text-neutral-400">
+    <footer className="relative mt-20 bg-white dark:bg-neutral-900 border-t border-neutral-200 dark:border-neutral-800 pt-12 pb-24 text-neutral-600 dark:text-neutral-400">
+      {/* Decorative Christmas trees perched along the footer horizon */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none hidden sm:flex items-end gap-1 absolute -top-12 left-6 lg:left-14 z-10"
+      >
+        <ChristmasTree className="w-8 h-10" />
+        <ChristmasTree className="w-10 h-12" />
+      </div>
+      <div
+        aria-hidden="true"
+        className="pointer-events-none flex items-end gap-1 absolute -top-10 sm:-top-14 right-4 sm:right-8 lg:right-14 z-10"
+      >
+        <ChristmasTree className="w-9 h-11 sm:w-12 sm:h-14" />
+        <ChristmasTree className="w-7 h-9 sm:w-9 sm:h-11" />
+      </div>
+
+      {/* Draped Christmas string lights */}
+      <ChristmasLights count={22} className="absolute -top-1 inset-x-0 z-20" />
+
       <div className="max-w-6xl mx-auto px-4">
         {/* Top Grid: Restaurant Info */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-8 pb-10 border-b border-neutral-200/80 dark:border-neutral-800">

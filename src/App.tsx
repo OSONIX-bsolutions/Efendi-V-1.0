@@ -12,6 +12,7 @@ import { FoodDetailModal } from './components/FoodDetailModal';
 import { MyOrdersModal } from './components/MyOrdersModal';
 import { Footer } from './components/Footer';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { SnowfallOverlay } from './components/ChristmasDecor';
 import { t } from './i18n/translations';
 import { MenuItem } from './types';
 import { Utensils, Heart, Sparkles, LayoutGrid, List, PlusCircle, AlertTriangle, RefreshCw } from 'lucide-react';
@@ -199,7 +200,8 @@ const MainMenuApp: React.FC = () => {
   }
 
   return (
-    <div className="min-h-screen flex flex-col bg-neutral-50 dark:bg-neutral-950 text-neutral-900 dark:text-neutral-100 transition-colors">
+    <div className="min-h-screen flex flex-col bg-neutral-50 dark:bg-neutral-950 text-neutral-900 dark:text-neutral-100 transition-colors overflow-x-clip">
+      <SnowfallOverlay />
       {/* Header Bar */}
       <Header
         onOpenQR={() => setIsQROpen(true)}
